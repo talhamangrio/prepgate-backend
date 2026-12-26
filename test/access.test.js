@@ -41,6 +41,7 @@ test('academy scope, paid access and guest practice',async t=>{
   const issue=async()=> (await call(a,'post',path+'/keys',{emails:['buyer@example.org']})).codes[0];
   const batch=await call(a,'post',path+'/keys',{emails:['friend@example.org','buyer@example.org'],days:1});
   assert.equal(batch.codes.length,2);
+  for(const key of batch.codes)assert.match(key,/^[1-9]\d{5}$/);
   assert.notEqual(batch.codes[0],batch.codes[1]);
   await call(buyer,'post',exam+'/redeem',{code:batch.codes[0]},400);
   const code=batch.codes[1];
@@ -73,7 +74,9 @@ test('academy scope, paid access and guest practice',async t=>{
   const Pass=require('../models/Pass');
   assert.equal(await Pass.exists({_id:keys.find(k=>k.state==='unused')._id}),null);
   const old=await call(a,'post',path+'/keys',{emails:['friend@example.org']});
-  await Pass.updateOne({digest:Pass.hash(old.codes[0])},{expiresAt:new Date(0)});
+  for(let n=0;n<5;n++)await call(friend,'post',exam+'/redeem',{code:'000000'},400);
+  await call(friend,'post',exam+'/redeem',{code:old.codes[0]},429);
+  await Pass.updateOne({test:id,state:'unused'},{expiresAt:new Date(0)});
   for(const token of [a,admin])assert.deepEqual((await call(token,'get',path+'/keys')).map(k=>k.state),['used']);
   await call(friend,'post',exam+'/redeem',{code:old.codes[0]},400);
   const replacement=await call(admin,'post',path+'/keys',{emails:['friend@example.org']});
@@ -94,6 +97,11 @@ test('academy scope, paid access and guest practice',async t=>{
   for(const token of [a,admin])assert.deepEqual((await call(token,'get',path+'/keys')).map(k=>k.state),['used']);
   await call(friend,'get',exam+'/questions',{},403);
   await call(a,'post',path+'/keys',{emails:['friend@example.org']},409);
+  const legacy=await register('legacy@example.org');
+  const account=await require('../models/User').findOne({email:'legacy@example.org'});
+  const legacyCode='ABCD-1234-EF12-9988-ABCD-EF34';
+  await Pass.create({test:id,buyer:account._id,digest:Pass.hash(legacyCode),expiresAt:new Date(Date.now()+60000)});
+  await call(legacy,'post',exam+'/redeem',{code:legacyCode});
   const assigned=await call(admin,'patch',path,{owner:null});
   assert.equal(assigned.owner,null);
   await call(a,'get',path+'/keys',{},404);

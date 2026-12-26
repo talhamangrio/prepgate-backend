@@ -81,8 +81,17 @@ router.post('/tests/:testId/redeem',auth,async(req,res)=>{
   if(!test)return res.status(404).json({message:'Paid test unavailable'});
   try {
     await expireAttempt(test,req.user.id);
-    const pass=await Pass.findOneAndUpdate({test:test._id,buyer:req.user.id,state:'unused',expiresAt:{$gt:new Date()},
-      digest:Pass.hash(String(req.body.code||''))},{student:req.user.id,state:'active',redeemedAt:new Date()});
+    const now=new Date();
+    const eligible={test:test._id,buyer:req.user.id,state:'unused',expiresAt:{$gt:now}};
+    // Reserve one of five checks in a rolling 15-minute window, across server instances.
+    const candidate=await Pass.findOneAndUpdate({...eligible,$or:[
+      {'guesses.4':{$exists:false}},{'guesses.0':{$lte:new Date(now.getTime()-900000)}}
+    ]},{$push:{guesses:{$each:[now],$slice:-5}}});
+    if(!candidate && await Pass.exists(eligible))
+      return res.status(429).json({message:'Too many code checks. Try again in 15 minutes.'});
+    const pass=candidate && await Pass.findOneAndUpdate({...eligible,_id:candidate._id,
+      digest:Pass.hash(String(req.body.code||''),test._id,req.user.id)},
+      {$set:{student:req.user.id,state:'active',redeemedAt:new Date()},$unset:{guesses:1}});
     if(!pass)return res.status(400).json({message:'Check the purchase account, key and expiry date.'});
     res.json({unlocked:true});
   }catch(err){
