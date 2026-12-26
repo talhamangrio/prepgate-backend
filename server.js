@@ -6,6 +6,14 @@ const connectDB = require('./db');
 
 const app = express();
 
+// One production deployment only. No request parameters participate in the migration.
+const schemaVersion = process.env.VERCEL_ENV === 'production'
+  ? connectDB().then(require('./utils/legacyOwnership')).catch(err => {
+      console.error('Ownership migration failed',err.name,err.code);
+      return 'retry';
+    })
+  : Promise.resolve('local');
+
 app.use(cors());
 app.use(express.json());
 
@@ -29,7 +37,8 @@ app.use('/api/admin', require('./routes/admin'));
 app.use('/api/contact', require('./routes/contact'));
 
 // Test route
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
+  res.set('X-Schema-Version',await schemaVersion);
   res.json({ message: 'PrepGate API is running!' });
 });
 
