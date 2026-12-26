@@ -15,6 +15,9 @@ const schema = new mongoose.Schema({
 schema.index({test:1,student:1},{unique:true,partialFilterExpression:{state:'active'}});
 // A second key cannot grant more attempts for the same account and test.
 schema.index({test:1,buyer:1},{unique:true,partialFilterExpression:{redeemedAt:{$exists:true}}});
+// Only unclaimed keys expire. Redeemed passes hold the account's attempt history.
+schema.index({expiresAt:1},{expireAfterSeconds:0,partialFilterExpression:{state:'unused'}});
+schema.index({createdAt:1},{expireAfterSeconds:0,partialFilterExpression:{state:"revoked",student:null,redeemedAt:null}});
 schema.statics.limit=3;
 schema.statics.finishRun=async function(pass,result){
   const count=pass.completed+1;

@@ -19,8 +19,12 @@ function register(router,auth,permit){
   router.get('/me',auth,(req,res)=>res.json({permissions:req.actor.permissions,name:req.actor.name}));
   const route='/tests/:testId/keys';
   router.get(route,auth,permit,async(req,res)=>{
-    const rows=await Pass.find({test:req.params.testId}).populate('buyer','name email').populate('student','name').sort({createdAt:-1});
-    res.json(rows);
+    const test=req.params.testId;
+    const rows=await Pass.find({test,$or:[
+      {state:'unused',expiresAt:{$gt:new Date()}},
+      {state:{$in:['active','used']}}
+    ]}).populate('buyer','name email').populate('student','name').sort({createdAt:-1});
+    res.set('Cache-Control','no-store').json(rows);
   });
   router.post(route,auth,permit,async(req,res)=>{
     const {emails,days=30}=req.body;
@@ -41,7 +45,11 @@ function register(router,auth,permit){
     res.set('Cache-Control','no-store').json({codes:await Pass.issue(test,ordered,days)});
   });
   router.delete(route+'/:key',auth,permit,async(req,res)=>{
-    const row=await Pass.findOneAndUpdate({_id:req.params.key,test:req.params.testId,state:{$in:['unused','active']}},{state:'revoked'});
+    const match={_id:req.params.key,test:req.params.testId};
+    const unused=await Pass.findOneAndDelete({...match,state:'unused'});
+    // Keep the redeemed account lock so revocation can't reset the three-attempt cap.
+    const row=unused || await Pass.findOneAndUpdate({...match,state:'active'},
+      {$set:{state:'revoked'},$unset:{suffix:1,runId:1,startedAt:1}});
     if(!row)return res.status(409).json({message:'Key unavailable'});
     res.json({ok:true});
   });

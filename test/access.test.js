@@ -70,6 +70,12 @@ test('academy scope, paid access and guest practice',async t=>{
   assert.equal(keys.find(k=>k.state==='used').history.length,3);
   await call(admin,'delete',path+'/keys/'+keys.find(k=>k.state==='unused')._id);
   await call(friend,'post',exam+'/redeem',{code:batch.codes[0]},400);
+  const Pass=require('../models/Pass');
+  assert.equal(await Pass.exists({_id:keys.find(k=>k.state==='unused')._id}),null);
+  const old=await call(a,'post',path+'/keys',{emails:['friend@example.org']});
+  await Pass.updateOne({digest:Pass.hash(old.codes[0])},{expiresAt:new Date(0)});
+  for(const token of [a,admin])assert.deepEqual((await call(token,'get',path+'/keys')).map(k=>k.state),['used']);
+  await call(friend,'post',exam+'/redeem',{code:old.codes[0]},400);
   const replacement=await call(admin,'post',path+'/keys',{emails:['friend@example.org']});
   await call(friend,'post',exam+'/redeem',{code:replacement.codes[0]});
   const timed=await call(friend,'get',exam+'/questions');
@@ -81,6 +87,13 @@ test('academy scope, paid access and guest practice',async t=>{
   const retry=await call(friend,'get',exam+'/questions');
   assert.notEqual(retry.runId,timed.runId);
   await call(friend,'post','exam/submit',{...submit,runId:timed.runId},409);
+  const active=(await call(a,'get',path+'/keys')).find(k=>k.state==='active');
+  await Pass.updateOne({_id:active._id},{expiresAt:new Date(0)});
+  assert.equal((await call(admin,'get',path+'/keys')).length,2);
+  await call(a,'delete',path+'/keys/'+active._id);
+  for(const token of [a,admin])assert.deepEqual((await call(token,'get',path+'/keys')).map(k=>k.state),['used']);
+  await call(friend,'get',exam+'/questions',{},403);
+  await call(a,'post',path+'/keys',{emails:['friend@example.org']},409);
   const assigned=await call(admin,'patch',path,{owner:null});
   assert.equal(assigned.owner,null);
   await call(a,'get',path+'/keys',{},404);
