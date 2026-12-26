@@ -21,21 +21,27 @@ const bcrypt = require('bcryptjs');
 // permissions }) is attached to `req` so subsequent middleware can
 // decide whether the actor is allowed for this specific route.
 // ---------------------------------------------------------------
-function authenticate(req, res, next) {
+const academy = require('../utils/academy');
+const Pass = require('../models/Pass');
+async function authenticate(req, res, next) {
   const token = req.header('Authorization')?.replace('Bearer ', '');
   if (!token) return res.status(401).json({ message: 'No token' });
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     if (decoded.isAdmin) {
       req.actor = { type: 'admin', decoded, permissions: null };
-      req.admin = decoded;
+      req.admin = decoded; req.scope = {};
       return next();
     }
     if (decoded.isModerator) {
+      const mod = await Moderator.findOne({_id:decoded.moderatorId,active:true});
+      if(!mod) return res.status(401).json({message:'Academy disabled'});
+      req.scope={owner:mod._id};
       req.actor = {
+        name:mod.name,
         type: 'moderator',
         decoded,
-        permissions: decoded.permissions || {}
+        permissions: mod.permissions
       };
       req.moderator = decoded;
       return next();
@@ -52,9 +58,17 @@ const adminAuth = authenticate;
 // Per-route permission gate. Admins always pass. Moderators must have
 // the named boolean flag set to `true` on their JWT's `permissions`.
 function requirePermission(perm) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     if (!req.actor) return res.status(401).json({ message: 'No token' });
     if (req.actor.type === 'admin') return next();
+    if (perm==='messages' || (perm==='users' && req.method!=='GET'))
+      return res.status(403).json({message:'Administrator only'});
+    if (perm==='tests') {
+      let id = req.params.testId || req.params.id;
+      if(req.route.path==='/questions/:id') id=(await Question.findById(id))?.test;
+      if((req.params.testId || req.params.id) && (!id || !await Test.exists({_id:id,...req.scope})))
+        return res.status(404).json({message:'Test unavailable'});
+    }
     if (req.actor.type === 'moderator' && req.actor.permissions && req.actor.permissions[perm]) {
       return next();
     }
@@ -75,8 +89,8 @@ function adminOnly(req, res, next) {
 router.post('/login', async (req, res) => {
   const { email, password } = req.body;
   const adminEmail = process.env.ADMIN_EMAIL || 'admin@prepgate.com';
-  const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
-  if (email !== adminEmail || password !== adminPassword) {
+  const adminPassword = process.env.ADMIN_PASSWORD;
+  if (!adminPassword || email !== adminEmail || password !== adminPassword) {
     return res.status(401).json({ message: 'Invalid admin credentials' });
   }
   const token = jwt.sign({ isAdmin: true, email }, process.env.JWT_SECRET, { expiresIn: '7d' });
@@ -86,12 +100,17 @@ router.post('/login', async (req, res) => {
 // ---------------------------------------------------------------
 // Stats (kept for the dashboard overview tab)
 // ---------------------------------------------------------------
+academy.register(router,adminAuth,requirePermission('tests'));
+async function ownedRecords(req){
+  return req.moderator ? {test:{$in:await Test.distinct('_id',req.scope)}} : {};
+}
 router.get('/stats', adminAuth, requirePermission('dashboard'), async (req, res) => {
   try {
-    const totalUsers = await User.countDocuments();
-    const totalAttempts = await Attempt.countDocuments();
-    const totalQuestions = await Question.countDocuments();
-    const totalTests = await Test.countDocuments();
+    const filter=await ownedRecords(req);
+    const totalUsers=req.moderator ? (await Attempt.distinct('user',filter)).length : await User.countDocuments();
+    const totalAttempts = await Attempt.countDocuments(filter);
+    const totalQuestions = await Question.countDocuments(filter);
+    const totalTests = await Test.countDocuments(req.scope);
     res.json({ totalUsers, totalAttempts, totalQuestions, totalTests });
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -104,7 +123,7 @@ router.get('/stats', adminAuth, requirePermission('dashboard'), async (req, res)
 // ---------------------------------------------------------------
 router.get('/subjects', adminAuth, requirePermission('tests'), async (req, res) => {
   try {
-    const subjects = await Test.distinct('subject');
+    const subjects = await Test.distinct('subject',req.scope);
     res.json({ subjects: subjects.filter(Boolean).sort() });
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -123,10 +142,12 @@ router.get('/subjects', adminAuth, requirePermission('tests'), async (req, res) 
 router.get('/tests', adminAuth, requirePermission('tests'), async (req, res) => {
   try {
     await autoGoLive();
-    const tests = await Test.find()
+    const tests = await Test.find(req.scope)
       .select('-__v')
       .sort({ subject: 1, createdAt: 1 });
-    res.json(tests);
+    const names = req.moderator ? [] : await Moderator.find().select('name');
+    const lookup=new Map(names.map(m=>[String(m._id),m.name]));
+    res.json(tests.map(t=>({...t.toObject(),academyName:req.actor.name||lookup.get(String(t.owner))||'PrepGate'})));
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
   }
@@ -154,7 +175,10 @@ router.post('/tests', adminAuth, requirePermission('tests'), async (req, res) =>
       return res.status(400).json({ message: `status must be 'coming_soon' or 'live'` });
     }
     const org = normaliseOrganiser(organiser);
+    const settings = await academy.settings(req);
+    if(!settings)return res.status(400).json({message:'Check the academy, whole rupee price and WhatsApp number with country code.'});
     const test = new Test({
+      ...settings,
       name: String(name).trim(),
       subject: String(subject || 'General').trim(),
       durationSec: Number.isFinite(durationSec) && durationSec >= 60 ? Number(durationSec) : 3000,
@@ -209,7 +233,11 @@ router.patch('/tests/:id', adminAuth, requirePermission('tests'), async (req, re
     if (req.body.organiser !== undefined) {
       update.organiser = normaliseOrganiser(req.body.organiser);
     }
-    const test = await Test.findByIdAndUpdate(req.params.id, { $set: update }, { new: true });
+    const prior=await Test.findOne({_id:req.params.id,...req.scope});
+    if(!prior)return res.status(404).json({message:'Test unavailable'});
+    const settings=await academy.settings(req,prior);
+    if(!settings)return res.status(400).json({message:'Check the academy, whole rupee price and WhatsApp number with country code.'});
+    const test=await Test.findOneAndUpdate({_id:req.params.id,...req.scope},{$set:{...update,...settings}},{returnDocument:'after',runValidators:true});
     if (!test) return res.status(404).json({ message: 'Test not found' });
     res.json(test);
   } catch (err) {
@@ -220,8 +248,9 @@ router.patch('/tests/:id', adminAuth, requirePermission('tests'), async (req, re
 // Delete test AND its questions + attempts + sessions
 router.delete('/tests/:id', adminAuth, requirePermission('tests'), async (req, res) => {
   try {
-    const test = await Test.findByIdAndDelete(req.params.id);
+    const test = await Test.findOneAndDelete({_id:req.params.id,...req.scope});
     if (!test) return res.status(404).json({ message: 'Test not found' });
+    await Pass.deleteMany({test:test._id});
     await Question.deleteMany({ test: test._id });
     await Attempt.deleteMany({ test: test._id });
     const Session = require('../models/Session');
@@ -311,6 +340,7 @@ router.post('/tests/:testId/questions/bulk', adminAuth, requirePermission('tests
     }
 
     // Replace existing questions for this test
+    await Pass.deleteMany({test:test._id});
     await Question.deleteMany({ test: test._id });
     await Question.insertMany(docs);
 
@@ -366,7 +396,8 @@ router.get('/tests/:testId/rankings.csv', adminAuth, requirePermission('tests'),
 
     const escape = (v) => {
       if (v === null || v === undefined) return '';
-      const s = String(v);
+      const raw = String(v);
+      const s = /^\s*[=+@-]/.test(raw) ? "'"+raw : raw;
       if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
       return s;
     };
@@ -404,10 +435,11 @@ router.get('/tests/:testId/rankings.csv', adminAuth, requirePermission('tests'),
 // ---------------------------------------------------------------
 router.get('/users', adminAuth, requirePermission('users'), async (req, res) => {
   try {
-    const users = await User.find().select('-password').sort({ createdAt: -1 });
+    const filter=await ownedRecords(req);
+    const users = await User.find(req.moderator?{_id:{$in:await Attempt.distinct('user',filter)}}:{}).select('-password').sort({ createdAt: -1 });
     // Attach total attempt count via a separate query — cheap and avoids
     // the old per-user level-counter fields that no longer exist.
-    const counts = await Attempt.aggregate([
+    const counts = await Attempt.aggregate([{$match:filter},
       { $group: { _id: '$user', count: { $sum: 1 } } }
     ]);
     const countMap = new Map(counts.map(c => [String(c._id), c.count]));
@@ -439,7 +471,7 @@ router.delete('/users/:id', adminAuth, requirePermission('users'), async (req, r
 // ---------------------------------------------------------------
 router.get('/questions', adminAuth, requirePermission('tests'), async (req, res) => {
   try {
-    const questions = await Question.find()
+    const questions = await Question.find(await ownedRecords(req))
       .populate('test', 'name subject')
       .sort({ test: 1, order: 1, _id: 1 })
       .select('-__v');
@@ -454,7 +486,7 @@ router.get('/questions', adminAuth, requirePermission('tests'), async (req, res)
 // ---------------------------------------------------------------
 router.get('/announcements', adminAuth, requirePermission('announcements'), async (req, res) => {
   try {
-    const announcements = await Announcement.find().sort({ createdAt: -1 });
+    const announcements = await Announcement.find(req.scope).sort({ createdAt: -1 });
     res.json(announcements);
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -464,7 +496,7 @@ router.get('/announcements', adminAuth, requirePermission('announcements'), asyn
 router.post('/announcements', adminAuth, requirePermission('announcements'), async (req, res) => {
   try {
     const { title, description, emoji } = req.body;
-    const ann = new Announcement({ title, description, emoji: emoji || '📢' });
+    const ann = new Announcement({ ...req.scope, title, description, emoji: emoji || '📢' });
     await ann.save();
     res.json(ann);
   } catch (err) {
@@ -474,7 +506,7 @@ router.post('/announcements', adminAuth, requirePermission('announcements'), asy
 
 router.delete('/announcements/:id', adminAuth, requirePermission('announcements'), async (req, res) => {
   try {
-    await Announcement.findByIdAndDelete(req.params.id);
+    await Announcement.findOneAndDelete({_id:req.params.id,...req.scope});
     res.json({ message: 'Deleted' });
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -543,7 +575,7 @@ router.post('/moderators', adminAuth, adminOnly, async (req, res) => {
         announcements: !!(permissions && permissions.announcements),
         messages:      !!(permissions && permissions.messages)
       },
-      active: true
+      active: req.body.active !== false
     });
     await mod.save();
     res.json({
@@ -565,6 +597,13 @@ router.post('/moderators', adminAuth, adminOnly, async (req, res) => {
 router.patch('/moderators/:id', adminAuth, adminOnly, async (req, res) => {
   try {
     const update = {};
+    if(req.body.email!==undefined){
+      const email=String(req.body.email).trim().toLowerCase();
+      if(!email || email===(process.env.ADMIN_EMAIL||'admin@prepgate.com').toLowerCase() ||
+        await User.exists({email}) || await Moderator.exists({email,_id:{$ne:req.params.id}}))
+        return res.status(400).json({message:'Email unavailable'});
+      update.email=email;
+    }
     if (req.body.name !== undefined) update.name = String(req.body.name).trim();
     if (req.body.active !== undefined) update.active = !!req.body.active;
     if (req.body.permissions !== undefined) {
@@ -588,7 +627,7 @@ router.patch('/moderators/:id', adminAuth, adminOnly, async (req, res) => {
     const mod = await Moderator.findByIdAndUpdate(
       req.params.id,
       { $set: update },
-      { new: true }
+      { returnDocument: 'after' }
     ).select('-password -__v');
     if (!mod) return res.status(404).json({ message: 'Moderator not found' });
     res.json(mod);
@@ -602,7 +641,9 @@ router.delete('/moderators/:id', adminAuth, adminOnly, async (req, res) => {
   try {
     const mod = await Moderator.findByIdAndDelete(req.params.id);
     if (!mod) return res.status(404).json({ message: 'Moderator not found' });
-    res.json({ message: 'Moderator deleted' });
+    await Test.updateMany({owner:mod._id},{$set:{owner:null}});
+    await Announcement.updateMany({owner:mod._id},{$set:{owner:null}});
+    res.json({ message: 'Academy deleted' });
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
   }
@@ -634,7 +675,7 @@ router.patch('/messages/:id', adminAuth, requirePermission('messages'), async (r
     const msg = await Message.findByIdAndUpdate(
       req.params.id,
       { $set: update },
-      { new: true }
+      { returnDocument: 'after' }
     ).select('-__v');
     if (!msg) return res.status(404).json({ message: 'Message not found' });
     res.json(msg);

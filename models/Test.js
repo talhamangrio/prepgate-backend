@@ -69,6 +69,9 @@ const mongoose = require('mongoose');
  *   the page is reloaded).
  */
 const TestSchema = new mongoose.Schema({
+  owner: {type:mongoose.Schema.Types.ObjectId, ref:'Moderator',default:null,index:true},
+  price: {type:Number,default:0,min:0},
+  whatsapp: {type:String,default:''},
   name: { type: String, required: true, trim: true },
   subject: { type: String, required: true, default: 'General', trim: true, index: true },
   durationSec: { type: Number, required: true, default: 3000, min: 60 },

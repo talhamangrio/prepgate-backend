@@ -1,0 +1,91 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {MongoMemoryServer}=require('mongodb-memory-server-core');
+const mongoose=require('mongoose');
+const request=require('supertest');
+const {randomUUID}=require('node:crypto');
+
+test('academy scope, paid access and guest practice',async t=>{
+  const db=await MongoMemoryServer.create();
+  t.after(async()=>{await mongoose.disconnect();await db.stop()});
+  const password=randomUUID();
+  Object.assign(process.env,{MONGO_URI:db.getUri(),JWT_SECRET:randomUUID(),ADMIN_PASSWORD:password,ADMIN_EMAIL:'admin@example.org'});
+  const api=request(require('../server'));
+  const call=(token,method,path,body={},status=200)=>api[method]('/api/'+path).set('Authorization','Bearer '+token).send(body).expect(status).then(r=>r.body);
+  const login=async email=>(await call('','post','auth/login',{email,password})).token;
+  const admin=await login(process.env.ADMIN_EMAIL);
+  const staff=[];
+  for(const name of ['North','South']){
+    const email=name.toLowerCase()+'@example.org';
+    await call(admin,'post','admin/moderators',{email,name,password,permissions:{dashboard:true,tests:true,users:true}});
+    staff.push(await login(email));
+  }
+  const [a,b]=staff;
+  const free=await call(a,'post','admin/tests',{name:'English practice'});
+  const paid=await call(a,'post','admin/tests',{name:'Biology mock',whatsapp:'923001234567',price:300});
+  const id=paid._id, path='admin/tests/'+id, exam='exam/tests/'+id;
+  for(const test of [free,paid]){
+    await require('../models/Question').create({test:test._id,question:'Which is a mammal?',options:{A:'Cow',B:'Toad',C:'Carp',D:'Lizard'},correct:'A'});
+    await call(admin,'patch','admin/tests/'+test._id,{subject:'Science'});
+  }
+  assert.equal((await call(b,'get','admin/tests')).length,0);
+  for(const suffix of ['/keys','/questions','/rankings.csv'])await call(b,'get',path+suffix,{},404);
+  await call(b,'patch',path,{price:0},404);
+  await call(b,'delete',path,{},404);
+  assert.equal((await call(admin,'get','admin/tests')).length,2);
+  const guest=(await call('','post','auth/guest',{name:'Guest'})).token;
+  await call(guest,'get','exam/tests/'+free._id+'/questions');
+  await call(guest,'get',exam+'/questions',{},403);
+  const register=async email=>(await call('','post','auth/register',{email,password,name:'Student'})).token;
+  const buyer=await register('buyer@example.org'),friend=await register('friend@example.org');
+  const issue=async()=> (await call(a,'post',path+'/keys',{emails:['buyer@example.org']})).codes[0];
+  const batch=await call(a,'post',path+'/keys',{emails:['friend@example.org','buyer@example.org'],days:1});
+  assert.equal(batch.codes.length,2);
+  assert.notEqual(batch.codes[0],batch.codes[1]);
+  await call(buyer,'post',exam+'/redeem',{code:batch.codes[0]},400);
+  const code=batch.codes[1];
+  await call(friend,'post',exam+'/redeem',{code},400);
+  const parallel=await Promise.all([1,2].map(()=>api.post('/api/'+exam+'/redeem').set('Authorization','Bearer '+buyer).send({code})));
+  assert.deepEqual(parallel.map(r=>r.status).sort(),[200,400]);
+  await call(buyer,'post',exam+'/redeem',{code},400);
+  await call(friend,'get',exam+'/questions',{},403);
+  const first=await call(buyer,'get',exam+'/questions');
+  const q=first.questions[0];
+  assert.equal(q.correct,undefined);
+  assert.equal((await call(buyer,'get',exam+'/questions')).runId,first.runId);
+  const submit={testId:id,answers:{[q._id]:'A'},runId:first.runId};
+  const race=await Promise.all([1,2].map(()=>api.post('/api/exam/submit').set('Authorization','Bearer '+buyer).send(submit)));
+  assert.deepEqual(race.map(r=>r.status).sort(),[200,409]);
+  assert.equal((await call(buyer,'get',exam+'/access')).remaining,2);
+  for(const left of [1,0]){
+    const next=await call(buyer,'get',exam+'/questions');
+    await call(buyer,'post','exam/submit',submit,409);
+    const result=await call(buyer,'post','exam/submit',{testId:id,answers:{},runId:next.runId});
+    assert.equal(result.attemptsLeft,left);
+    assert.equal(result.bestCorrectCount,1);
+  }
+  await call(buyer,'get',exam+'/questions',{},403);
+  await call(a,'post',path+'/keys',{emails:['buyer@example.org']},409);
+  const keys=await call(admin,'get',path+'/keys');
+  assert.equal(keys.find(k=>k.state==='used').history.length,3);
+  await call(admin,'delete',path+'/keys/'+keys.find(k=>k.state==='unused')._id);
+  await call(friend,'post',exam+'/redeem',{code:batch.codes[0]},400);
+  const replacement=await call(admin,'post',path+'/keys',{emails:['friend@example.org']});
+  await call(friend,'post',exam+'/redeem',{code:replacement.codes[0]});
+  const timed=await call(friend,'get',exam+'/questions');
+  await call(friend,'post','exam/session/save',{testId:id,runId:timed.runId,answers:{[q._id]:'A'},currentIndex:0,remainingTime:900});
+  assert.equal((await call(friend,'get','exam/session/'+id)).answers[q._id],'A');
+  await require('../models/Pass').updateOne({runId:timed.runId},{startedAt:new Date(0)});
+  assert.equal((await call(friend,'get',exam+'/access')).remaining,2);
+  assert.equal(await call(friend,'get','exam/session/'+id),null);
+  const retry=await call(friend,'get',exam+'/questions');
+  assert.notEqual(retry.runId,timed.runId);
+  await call(friend,'post','exam/submit',{...submit,runId:timed.runId},409);
+  const assigned=await call(admin,'patch',path,{owner:null});
+  assert.equal(assigned.owner,null);
+  await call(a,'get',path+'/keys',{},404);
+  await call(admin,'patch',path,{owner:paid.owner});
+  await call(a,'get',path+'/keys');
+  await call(admin,'patch','admin/moderators/'+paid.owner,{active:false});
+  await call(a,'get','admin/tests',{},401);
+});

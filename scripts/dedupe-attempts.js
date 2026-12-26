@@ -12,7 +12,8 @@
 const mongoose = require('mongoose');
 const Attempt = require('../models/Attempt');
 
-const MONGO_URI = process.env.MONGO_URI || 'mongodb+srv://exbussinessman_db_user:jsfWWwTmX0ia4WMa@prepgate-cluster.s6webt3.mongodb.net/?appName=prepgate-cluster';
+const MONGO_URI = process.env.MONGO_URI;
+if (!MONGO_URI) throw new Error('MONGO_URI required');
 
 (async () => {
   console.log('Connecting to MongoDB...');

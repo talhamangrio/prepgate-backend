@@ -10,6 +10,8 @@ const mongoose = require('mongoose');
  *   the frontend so a page refresh can resume mid-exam.
  */
 const SessionSchema = new mongoose.Schema({
+  runId:String,
+  pass: {type: mongoose.ObjectId, ref:'Pass',default:null},
   user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   test: { type: mongoose.Schema.Types.ObjectId, ref: 'Test', index: true, default: null },
   level: { type: Number, default: null },     // legacy

@@ -22,7 +22,8 @@ const mongoose = require('mongoose');
 const Test = require('../models/Test');
 const autoGoLive = require('../utils/autoGoLive');
 
-const MONGO_URI = process.env.MONGO_URI || 'mongodb+srv://exbussinessman_db_user:jsfWWwTmX0ia4WMa@prepgate-cluster.s6webt3.mongodb.net/?appName=prepgate-cluster';
+const MONGO_URI = process.env.MONGO_URI;
+if (!MONGO_URI) throw new Error('MONGO_URI required');
 
 async function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 

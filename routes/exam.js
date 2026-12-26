@@ -10,11 +10,13 @@ const autoGoLive = require('../utils/autoGoLive');
 const jwt = require('jsonwebtoken');
 
 // Auth middleware
-const auth = (req, res, next) => {
+const Pass = require('../models/Pass');
+const auth = async (req, res, next) => {
   const token = req.header('Authorization')?.replace('Bearer ', '');
   if (!token) return res.status(401).json({ message: 'No token' });
   try {
     req.user = jwt.verify(token, process.env.JWT_SECRET);
+    if(!req.user.id || !await User.exists({_id:req.user.id}))return res.status(401).json({message:'Student session required'});
     next();
   } catch {
     res.status(401).json({ message: 'Invalid token' });
@@ -36,7 +38,7 @@ router.get('/tests', async (req, res) => {
     const filter = { active: true };
     if (req.query.subject) filter.subject = req.query.subject;
     const tests = await Test.find(filter)
-      .select('-__v')
+      .select('-__v -owner')
       .sort({ subject: 1, createdAt: 1 });
     res.json(tests);
   } catch (err) {
@@ -51,8 +53,8 @@ router.get('/tests', async (req, res) => {
 router.get('/tests/:testId', async (req, res) => {
   try {
     await autoGoLive();
-    const test = await Test.findById(req.params.testId).select('-__v');
-    if (!test) return res.status(404).json({ message: 'Test not found' });
+    const test = await Test.findById(req.params.testId).select('-__v -owner');
+    if (!test?.active) return res.status(404).json({ message: 'Test not found' });
     res.json(test);
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -60,16 +62,70 @@ router.get('/tests/:testId', async (req, res) => {
 });
 
 // Get questions for a test (auth required — students only)
-router.get('/tests/:testId/questions', auth, async (req, res) => {
+async function expireAttempt(test,student){
+  const before=new Date(Date.now()-(test.durationSec+60)*1000);
+  const stale=await Pass.findOne({test:test._id,student,state:'active',startedAt:{$lt:before}});
+  if(stale)await Pass.finishRun(stale,{expired:true,submittedAt:new Date()});
+}
+router.get('/tests/:testId/access',auth,async(req,res)=>{
+  const test=await Test.findById(req.params.testId);
+  if(!test?.active)return res.status(404).json({message:'Test unavailable'});
+  await expireAttempt(test,req.user.id);
+  const pass=await Pass.findOne({test:test._id,student:req.user.id});
+  res.json({unlocked:pass?.state==='active',state:pass?.state,limit:Pass.limit,
+    remaining:pass?.state==='active'?Pass.limit-pass.completed:0,inProgress:!!pass?.startedAt});
+});
+router.post('/tests/:testId/redeem',auth,async(req,res)=>{
+  if(req.user.guest)return res.status(403).json({message:'Sign in to keep your purchase.'});
+  const test=await Test.findOne({_id:req.params.testId,active:true,status:'live',price:{$gt:0}});
+  if(!test)return res.status(404).json({message:'Paid test unavailable'});
   try {
-    const test = await Test.findById(req.params.testId);
-    if (!test) return res.status(404).json({ message: 'Test not found' });
+    await expireAttempt(test,req.user.id);
+    const pass=await Pass.findOneAndUpdate({test:test._id,buyer:req.user.id,state:'unused',expiresAt:{$gt:new Date()},
+      digest:Pass.hash(String(req.body.code||''))},{student:req.user.id,state:'active',redeemedAt:new Date()});
+    if(!pass)return res.status(400).json({message:'Check the purchase account, key and expiry date.'});
+    res.json({unlocked:true});
+  }catch(err){
+    if(err.code===11000)return res.status(409).json({message:'You already have access.'});
+    throw err;
+  }
+});
+
+async function guard(req,res,next){
+  const id=req.params.testId||req.body?.testId;
+  if(typeof id!=='string'||!/^[a-f0-9]{24}$/i.test(id))return res.status(400).json({message:'Invalid test'});
+  const test=await Test.findOne({_id:id,active:true,status:'live'});
+  if(!test)return res.status(404).json({message:'Test unavailable'});
+  req.exam=test;
+  if(!test.price)return next();
+  const match={test:id,student:req.user.id,state:'active'};
+  await expireAttempt(test,req.user.id);
+  req.pass=await Pass.findOne(match);
+  if(!req.pass)return res.status(403).json({message:'No paid attempts available.'});
+  if(req.method==='DELETE')return res.status(403).json({message:'Paid attempts cannot be reset.'});
+  if(req.method==='POST' && (!req.pass.runId||req.body.runId!==req.pass.runId))
+    return res.status(409).json({message:'This attempt has ended. Reopen the test.'});
+  next();
+}
+router.get('/tests/:testId/questions', auth, guard, async (req, res) => {
+  try {
+    const test = req.exam;
+    if (!test?.active) return res.status(404).json({ message: 'Test not found' });
 
     // Strip the `correct` field before sending to the client.
     const questions = await Question.find({ test: test._id })
       .sort({ order: 1, _id: 1 })
-      .select('-correct');
-    res.json({ test, questions });
+      .select('-correct -explanation');
+    if(!questions.length)return res.status(409).json({message:'No questions published yet.'});
+    if(req.pass && !req.pass.startedAt){
+      // Concurrent opens resume the same clock. A stale page cannot advance the counter.
+      const match={_id:req.pass._id,state:'active',completed:req.pass.completed};
+      await Pass.updateOne({...match,startedAt:null},{startedAt:new Date(),runId:require('node:crypto').randomUUID()});
+      req.pass=await Pass.findOne(match);
+      if(!req.pass)return res.status(409).json({message:'Reopen the test to check remaining attempts.'});
+    }
+    const seconds=req.pass ? Math.max(0,test.durationSec-Math.floor((Date.now()-req.pass.startedAt)/1000)) : undefined;
+    res.json({ test, questions, seconds,runId:req.pass?.runId });
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
   }
@@ -87,8 +143,8 @@ router.get('/tests/:testId/questions', auth, async (req, res) => {
 // routes/admin.js is NOT affected — admins always see rankings.
 router.get('/tests/:testId/ranking', async (req, res) => {
   try {
-    const test = await Test.findById(req.params.testId).select('name subject totalQuestions showRanking');
-    if (!test) return res.status(404).json({ message: 'Test not found' });
+    const test = await Test.findById(req.params.testId).select('name subject totalQuestions showRanking active');
+    if (!test?.active) return res.status(404).json({ message: 'Test not found' });
     if (test.showRanking === false) {
       return res.status(403).json({
         message: 'Ranking is hidden for this test.',
@@ -121,12 +177,12 @@ router.get('/tests/:testId/ranking', async (req, res) => {
 // ---------------------------------------------------------------
 
 // Save exam session (auto-save)
-router.post('/session/save', auth, async (req, res) => {
+router.post('/session/save', auth, guard, async (req, res) => {
   try {
     const { testId, currentIndex, answers, remainingTime, startedAt } = req.body;
     if (!testId) return res.status(400).json({ message: 'testId required' });
 
-    let session = await Session.findOne({ user: req.user.id, test: testId, completed: false });
+    let session = await Session.findOne({ pass:req.pass?._id||null,runId:req.pass?.runId||null, user: req.user.id, test: testId, completed: false });
     if (session) {
       session.currentIndex = currentIndex;
       session.answers = answers;
@@ -135,6 +191,7 @@ router.post('/session/save', auth, async (req, res) => {
       session.updatedAt = Date.now();
     } else {
       session = new Session({
+        pass:req.pass?._id||null,runId:req.pass?.runId||null,
         user: req.user.id,
         test: testId,
         currentIndex,
@@ -151,13 +208,15 @@ router.post('/session/save', auth, async (req, res) => {
 });
 
 // Get resume session
-router.get('/session/:testId', auth, async (req, res) => {
+router.get('/session/:testId', auth, guard, async (req, res) => {
   try {
     const session = await Session.findOne({
+      pass:req.pass?._id||null,runId:req.pass?.runId||null,
       user: req.user.id,
       test: req.params.testId,
       completed: false
     });
+    if(session && req.pass?.startedAt)session.remainingTime=Math.max(0,req.exam.durationSec-Math.floor((Date.now()-req.pass.startedAt)/1000));
     res.json(session || null);
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -165,7 +224,7 @@ router.get('/session/:testId', auth, async (req, res) => {
 });
 
 // Delete session (restart)
-router.delete('/session/:testId', auth, async (req, res) => {
+router.delete('/session/:testId', auth, guard, async (req, res) => {
   try {
     await Session.deleteOne({
       user: req.user.id,
@@ -182,16 +241,17 @@ router.delete('/session/:testId', auth, async (req, res) => {
 // Submit exam
 // ---------------------------------------------------------------
 
-router.post('/submit', auth, async (req, res) => {
+router.post('/submit', auth, guard, async (req, res) => {
   try {
-    const { testId, answers, startedAt } = req.body;
+    const { testId, answers } = req.body;
+    const startedAt=req.pass?.startedAt||req.body.startedAt;
     if (!testId) return res.status(400).json({ message: 'testId required' });
     if (!answers || typeof answers !== 'object') {
       return res.status(400).json({ message: 'answers object required' });
     }
 
-    const test = await Test.findById(testId);
-    if (!test) return res.status(404).json({ message: 'Test not found' });
+    const test = req.exam;
+    if (!test?.active) return res.status(404).json({ message: 'Test not found' });
 
     const user = await User.findById(req.user.id);
 
@@ -235,6 +295,11 @@ router.post('/submit', auth, async (req, res) => {
     // Otherwise discard the new submission and return the existing best.
     // -----------------------------------------------------------------
 
+    if(req.pass){
+      if(!req.pass.startedAt || !totalQuestions)return res.status(409).json({message:'Open your test first.'});
+      const claimed=await Pass.finishRun(req.pass,{correctCount,totalQuestions,submittedAt,timeTakenSeconds});
+      if(!claimed.modifiedCount)return res.status(409).json({message:'Already submitted or revoked.'});
+    }
     const existing = await Attempt.find({ user: user._id, test: test._id })
       .sort({ correctCount: -1, timeTakenSeconds: 1, submittedAt: 1 });
 
@@ -297,7 +362,7 @@ router.post('/submit', auth, async (req, res) => {
 
     // Mark any in-progress session complete
     await Session.updateOne(
-      { user: req.user.id, test: test._id, completed: false },
+      { user: req.user.id, test: test._id, runId:req.pass?.runId||null, completed: false },
       { completed: true }
     );
 
@@ -307,6 +372,7 @@ router.post('/submit', auth, async (req, res) => {
       totalQuestions,
       percentage,
       timeTakenSeconds,
+      attemptsLeft:req.pass?Pass.limit-req.pass.completed-1:undefined,
       attemptId: attempt._id,
       // isNewBest=true  → this submission was saved as the user's best
       // isNewBest=false → this submission was discarded; the user's stored

@@ -11,6 +11,7 @@ const mongoose = require('mongoose');
  * leaderboard; it has been removed along with that leaderboard.
  */
 const UserSchema = new mongoose.Schema({
+  guest: {type:Boolean,default:false},
   name: { type: String, required: true, trim: true },
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
   password: { type: String, required: true },

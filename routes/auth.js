@@ -22,6 +22,15 @@ const Moderator = require('../models/Moderator');
  */
 
 // Register (students only — admin email is reserved, moderators are admin-created)
+router.post('/guest',async(req,res)=>{
+  const name=String(req.body.name||'').trim().slice(0,60);
+  if(!name)return res.status(400).json({message:'Enter your display name.'});
+  const {randomUUID}=require('node:crypto');
+  const user=await User.create({name,guest:true,email:randomUUID()+'@guest.invalid',password:'disabled'});
+  const token=jwt.sign({id:user._id,guest:true},process.env.JWT_SECRET,{expiresIn:'7d'});
+  res.json({token,user:{id:user._id,name,guest:true}});
+});
+
 router.post('/register', async (req, res) => {
   try {
     const { name, email, password } = req.body;
@@ -89,7 +98,7 @@ router.post('/login', async (req, res) => {
 
     // 1) Admin check first
     const adminEmail = process.env.ADMIN_EMAIL || 'admin@prepgate.com';
-    const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
+    const adminPassword = process.env.ADMIN_PASSWORD;
     if (email === adminEmail && password === adminPassword) {
       const token = jwt.sign(
         { isAdmin: true, email },
@@ -138,7 +147,7 @@ router.post('/login', async (req, res) => {
 
     // 3) Student login
     const user = await User.findOne({ email });
-    if (!user) return res.status(400).json({ message: 'Invalid credentials' });
+    if (!user || user.guest) return res.status(400).json({ message: 'Invalid credentials' });
 
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) return res.status(400).json({ message: 'Invalid credentials' });
